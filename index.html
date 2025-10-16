@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Object Detection (Webcam) — JavaScript + TensorFlow.js COCO-SSD</title>
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#06b6d4;--muted:#9aa6b2;--white:#e6eef6}
+    html,body{height:100%;margin:0;font-family:Inter,Segoe UI,Roboto,system-ui,-apple-system,"Helvetica Neue",Arial}
+    body{background:linear-gradient(180deg,#071026 0%, #041022 100%);color:var(--white);display:flex;align-items:center;justify-content:center;padding:24px}
+    .app{width:100%;max-width:1100px;background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.02));border-radius:14px;padding:18px;box-shadow:0 6px 30px rgba(2,6,23,0.7)}
+    header{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+    header h1{font-size:18px;margin:0}
+    .grid{display:grid;grid-template-columns:1fr 300px;gap:12px}
+    .camera-wrap{position:relative;border-radius:10px;overflow:hidden;background:#000;min-height:420px}
+    video{width:100%;height:100%;object-fit:cover;display:block}
+    canvas{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+    .controls{display:flex;flex-direction:column;gap:10px;padding:12px}
+    .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));padding:12px;border-radius:10px}
+    .btn{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;border:0;background:var(--accent);color:#022;cursor:pointer}
+    .btn.secondary{background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--white)}
+    label{font-size:13px;color:var(--muted)}
+    input[type=range]{width:100%}
+    .status{font-size:13px;color:var(--muted)}
+    .log{max-height:150px;overflow:auto;padding:8px;background:rgba(255,255,255,0.02);border-radius:8px;font-size:13px}
+    footer{margin-top:12px;font-size:12px;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Object Detection (Webcam) — COCO-SSD + TensorFlow.js</h1>
+      <div style="margin-left:auto;font-size:13px;color:var(--muted)">Built with plain HTML/JS — open in Chrome/Edge (HTTPS or localhost)</div>
+    </header>
+
+    <div class="grid">
+      <section>
+        <div class="camera-wrap card" id="cameraCard">
+          <video id="video" autoplay playsinline muted></video>
+          <canvas id="overlay"></canvas>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button id="startBtn" class="btn">Start Camera</button>
+          <button id="stopBtn" class="btn secondary">Stop Camera</button>
+          <button id="snapBtn" class="btn secondary">Snapshot</button>
+          <a id="downloadLink" style="display:none"></a>
+        </div>
+      </section>
+
+      <aside class="controls">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <label>Model</label>
+              <div style="font-weight:600">COCO-SSD (real-time)</div>
+            </div>
+            <div class="status" id="modelStatus">Loading model...</div>
+          </div>
+          <hr style="opacity:.06;margin:8px 0">
+          <label for="scoreThresh">Score threshold: <span id="scoreVal">0.5</span></label>
+          <input id="scoreThresh" type="range" min="0" max="1" step="0.01" value="0.5">
+          <div style="display:flex;gap:8px;margin-top:8px">
+            <button id="pauseDetect" class="btn secondary">Pause Detection</button>
+            <button id="resumeDetect" class="btn">Resume Detection</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <label>Latest detections</label>
+          <div class="log" id="log">No detections yet</div>
+        </div>
+
+        <div class="card">
+          <label>Notes</label>
+          <ul style="margin:8px 0 0 18px;color:var(--muted);font-size:13px">
+            <li>Works on secure origins (https) or localhost.</li>
+            <li>COCO-SSD recognizes ~90 common object classes (person, bottle, chair, etc.).</li>
+            <li>For better performance, reduce video resolution or use a faster model.</li>
+          </ul>
+        </div>
+      </aside>
+    </div>
+
+    <footer>Tip: Run on localhost or a secure server; allow camera permission when prompted.</footer>
+  </div>
+
+  <!-- TensorFlow.js and COCO-SSD via CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.20.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.2/dist/coco-ssd.min.js"></script>
+
+  <script>
+    // Elements
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const snapBtn = document.getElementById('snapBtn');
+    const downloadLink = document.getElementById('downloadLink');
+    const modelStatus = document.getElementById('modelStatus');
+    const scoreThresh = document.getElementById('scoreThresh');
+    const scoreVal = document.getElementById('scoreVal');
+    const logEl = document.getElementById('log');
+    const pauseDetectBtn = document.getElementById('pauseDetect');
+    const resumeDetectBtn = document.getElementById('resumeDetect');
+
+    let model = null;
+    let stream = null;
+    let detectPaused = false;
+    let rafId = null;
+    let ctx = overlay.getContext('2d');
+
+    // keep device-friendly resolution
+    const VIDEO_WIDTH = 640;
+    const VIDEO_HEIGHT = 480;
+
+    overlay.width = VIDEO_WIDTH;
+    overlay.height = VIDEO_HEIGHT;
+
+    // Load model on page load
+    (async function loadModel(){
+      try {
+        modelStatus.textContent = 'Loading model...';
+        model = await cocoSsd.load();
+        modelStatus.textContent = 'Model loaded — ready';
+      } catch (err) {
+        console.error('Model load failed', err);
+        modelStatus.textContent = 'Model failed to load';
+      }
+    })();
+
+    // Start camera
+    async function startCamera(){
+      if (stream) return;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: VIDEO_WIDTH, height: VIDEO_HEIGHT }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+
+        // make canvas match actual video resolution
+        overlay.width = video.videoWidth || VIDEO_WIDTH;
+        overlay.height = video.videoHeight || VIDEO_HEIGHT;
+
+        runDetectionLoop();
+      } catch (err) {
+        alert('Camera access denied or not available. Open this page over HTTPS or localhost and allow camera access.');
+        console.error(err);
+      }
+    }
+
+    function stopCamera(){
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      if (rafId) cancelAnimationFrame(rafId);
+      ctx.clearRect(0,0,overlay.width,overlay.height);
+      logEl.innerHTML = 'Camera stopped';
+    }
+
+    // Snapshot
+    function snapshot(){
+      const tmp = document.createElement('canvas');
+      tmp.width = video.videoWidth || overlay.width;
+      tmp.height = video.videoHeight || overlay.height;
+      const tctx = tmp.getContext('2d');
+      tctx.drawImage(video,0,0,tmp.width,tmp.height);
+      tctx.drawImage(overlay,0,0,tmp.width,tmp.height);
+      tmp.toBlob(blob => {
+        const url = URL.createObjectURL(blob);
+        downloadLink.href = url;
+        downloadLink.download = 'snapshot.png';
+        downloadLink.click();
+        URL.revokeObjectURL(url);
+      });
+    }
+
+    // Detection loop
+    async function runDetectionLoop(){
+      if (!model) return;
+      if (!video || video.paused || video.ended) {
+        rafId = requestAnimationFrame(runDetectionLoop);
+        return;
+      }
+
+      if (!detectPaused) {
+        try {
+          const predictions = await model.detect(video);
+          drawPredictions(predictions);
+          updateLog(predictions);
+        } catch (err) {
+          console.error('Detect error', err);
+        }
+      }
+
+      rafId = requestAnimationFrame(runDetectionLoop);
+    }
+
+    function drawPredictions(predictions){
+      const w = overlay.width;
+      const h = overlay.height;
+      ctx.clearRect(0,0,w,h);
+      ctx.font = '16px sans-serif';
+      ctx.textBaseline = 'top';
+
+      const threshold = parseFloat(scoreThresh.value);
+
+      predictions.forEach(pred => {
+        if (pred.score < threshold) return;
+        const [x,y,width,height] = pred.bbox; // bbox: [x,y,width,height]
+
+        // scale if video's natural size differs from canvas
+        const sx = w / video.videoWidth;
+        const sy = h / video.videoHeight;
+
+        const rx = x * sx;
+        const ry = y * sy;
+        const rw = width * sx;
+        const rh = height * sy;
+
+        // box
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = 'rgba(6,182,212,0.9)';
+        ctx.strokeRect(rx, ry, rw, rh);
+
+        // label background
+        const label = `${pred.class} ${(pred.score*100).toFixed(1)}%`;
+        const textW = ctx.measureText(label).width + 8;
+        const textH = 18;
+        ctx.fillStyle = 'rgba(6,182,212,0.9)';
+        ctx.fillRect(rx, ry - textH, textW, textH);
+
+        // label text
+        ctx.fillStyle = '#001018';
+        ctx.fillText(label, rx + 4, ry - textH + 2);
+      });
+    }
+
+    function updateLog(predictions){
+      const threshold = parseFloat(scoreThresh.value);
+      const filtered = predictions.filter(p => p.score >= threshold);
+      if (filtered.length === 0) {
+        logEl.textContent = 'No objects above threshold';
+        return;
+      }
+      // show top 5
+      const items = filtered.slice(0,5).map(p => `${p.class} — ${(p.score*100).toFixed(1)}%`);
+      logEl.innerHTML = items.map(i => `<div>• ${i}</div>`).join('');
+    }
+
+    // UI wiring
+    startBtn.addEventListener('click', startCamera);
+    stopBtn.addEventListener('click', stopCamera);
+    snapBtn.addEventListener('click', snapshot);
+    scoreThresh.addEventListener('input', e => { scoreVal.textContent = e.target.value; });
+    pauseDetectBtn.addEventListener('click', () => { detectPaused = true; });
+    resumeDetectBtn.addEventListener('click', () => { detectPaused = false; });
+
+    // Auto-start camera if allowed
+    // (commented out so user can control) startCamera();
+
+    // Helpful cleanup on page hide
+    window.addEventListener('pagehide', stopCamera);
+  </script>
+</body>
+</html>
